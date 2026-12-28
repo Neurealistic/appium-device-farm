@@ -5,6 +5,7 @@ import DeviceFarmApiService from '../../api-service';
 import '../session/style.css';
 import { RefreshCw } from 'lucide-react';
 import DeviceCard from '../devicecard/DeviceCard';
+import DeviceControl from '../device-control/DeviceControl';
 
 interface IDeviceExplorerState {
   filter: IDeviceFilter;
@@ -13,6 +14,12 @@ interface IDeviceExplorerState {
   pendingSessionsCount: number;
   enableDevicePolling: boolean;
 }
+
+// A device is "connected/active" when it is online and (for iOS sims) booted.
+// Unbooted simulators report state Shutdown/Creating and are the dashboard noise
+// we hide by default.
+const isConnected = (d: IDevice) =>
+  !d.offline && d.state !== 'Shutdown' && d.state !== 'Creating';
 
 const DEFAULT_FILTER: IDeviceFilter = {
   platform: {
@@ -319,7 +326,12 @@ const styles = `
 
 export default class DeviceExplorer extends React.Component<
   object,
-  IDeviceExplorerState & { showFilterPopup: boolean }
+  IDeviceExplorerState & {
+    showFilterPopup: boolean;
+    liveView: boolean;
+    connectedOnly: boolean;
+    selectedDevice: IDevice | null;
+  }
 > {
   private devicePolling?: NodeJS.Timeout;
   private isMountedFlag = false;
@@ -335,6 +347,9 @@ export default class DeviceExplorer extends React.Component<
       filter: DEFAULT_FILTER,
       enableDevicePolling: true,
       showFilterPopup: false,
+      liveView: false,
+      connectedOnly: true,
+      selectedDevice: null,
     };
   }
 
@@ -420,6 +435,8 @@ export default class DeviceExplorer extends React.Component<
         (device.tags && filter.tags.some((tag) => device.tags.includes(tag)));
       const versionMatch = !filter.version || (device.version && device.version === filter.version); // legacy, for backward compat
       const deviceTypeMatch = !filter.deviceType || device.deviceType === filter.deviceType;
+      // Default view: only connected/active devices (hide the ~75 unbooted iOS sims).
+      const connectedMatch = !this.state.connectedOnly || isConnected(device);
       return (
         platformMatch &&
         stateMatch &&
@@ -427,18 +444,14 @@ export default class DeviceExplorer extends React.Component<
         versionsMatch &&
         tagsMatch &&
         versionMatch &&
-        deviceTypeMatch
+        deviceTypeMatch &&
+        connectedMatch
       );
     });
-    rawDevices.sort((a, b) => {
-      if (a.offline && !b.offline) {
-        return 1;
-      } else if (!a.offline && b.offline) {
-        return -1;
-      } else {
-        return 0;
-      }
-    });
+    // Rank connected-first: ready → busy → blocked → disconnected/offline.
+    const rank = (d: IDevice) =>
+      isConnected(d) ? (d.busy ? 1 : d.userBlocked ? 2 : 0) : 3;
+    rawDevices.sort((a, b) => rank(a) - rank(b));
     return rawDevices;
   };
 
@@ -662,8 +675,33 @@ export default class DeviceExplorer extends React.Component<
       <div className="w-full min-h-screen bg-gray-900 p-6">
         <style>{styles}</style>
         <div className="max-w-[1600px] mx-auto space-y-6">
-          {/* Search input and Filter Button */}
-          <div className="flex justify-end mb-4 relative gap-2">
+          {/* Toggles (left) + Search/Filter (right) */}
+          <div className="flex items-center justify-between mb-4 gap-2">
+            {/* Left: dashboard toggles */}
+            <div className="flex items-center gap-5">
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  className="sr-only peer"
+                  checked={this.state.liveView}
+                  onChange={(e) => this.setState({ liveView: e.target.checked })}
+                />
+                <span className="relative w-10 h-5 rounded-full bg-gray-700 peer-checked:bg-emerald-600 transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:h-4 after:w-4 after:rounded-full after:bg-white after:transition-transform peer-checked:after:translate-x-5" />
+                <span className="text-sm text-gray-200">Live view</span>
+              </label>
+              <label className="flex items-center gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  className="sr-only peer"
+                  checked={this.state.connectedOnly}
+                  onChange={(e) => this.setState({ connectedOnly: e.target.checked })}
+                />
+                <span className="relative w-10 h-5 rounded-full bg-gray-700 peer-checked:bg-blue-600 transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:h-4 after:w-4 after:rounded-full after:bg-white after:transition-transform peer-checked:after:translate-x-5" />
+                <span className="text-sm text-gray-200">Connected only</span>
+              </label>
+            </div>
+            {/* Right: search + filter */}
+            <div className="flex items-center gap-2 relative">
             <div className="relative w-72">
               <input
                 type="text"
@@ -830,6 +868,7 @@ export default class DeviceExplorer extends React.Component<
                 </div>
               </div>
             )}
+            </div>
           </div>
           {devices.length === 0 ? (
             <EmptyState />
@@ -839,12 +878,28 @@ export default class DeviceExplorer extends React.Component<
                 <DeviceCard
                   key={`${device.udid}-${device.nodeId}`}
                   device={device}
-                  reloadDevices={() => this.fetchDevices()}
-                  setDevicePollingStatus={this.setPollingStatus.bind(this)}
+                  liveView={this.state.liveView}
+                  onOpenControl={(d) => this.setState({ selectedDevice: d })}
                 />
               ))}
             </div>
           )}
+          {this.state.selectedDevice &&
+            (() => {
+              const sel =
+                this.state.devices.find(
+                  (d) =>
+                    d.udid === this.state.selectedDevice!.udid &&
+                    d.nodeId === this.state.selectedDevice!.nodeId,
+                ) || this.state.selectedDevice!;
+              return (
+                <DeviceControl
+                  device={sel}
+                  onClose={() => this.setState({ selectedDevice: null })}
+                  onChanged={() => this.fetchDevices()}
+                />
+              );
+            })()}
         </div>
       </div>
     );

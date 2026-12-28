@@ -9,6 +9,7 @@ import { config } from '../config';
 import _ from 'lodash';
 
 import GridRouter from './routers/grid';
+import LiveControlRouter from './routers/live-control';
 import { registerAuthenticationRoutes } from '../auth/routers';
 import { userService } from '../auth/services/user.service';
 import { IPluginArgs } from '../interfaces/IPluginArgs';
@@ -47,6 +48,7 @@ router.use(staticFilesRouter);
 
 function createRouter(pluginArgs: IPluginArgs) {
   GridRouter.register(apiRouter, pluginArgs);
+  LiveControlRouter.register(apiRouter);
 
   // Initialize admin user if needed
   userService.createInitialAdminIfNeeded().catch((err) => {
