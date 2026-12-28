@@ -4,6 +4,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import DeviceFarmApiService from '../../api-service';
 import { IDevice } from '../../interfaces/IDevice';
 import Avatar from '../common/Avatar';
+import LiveScreen from '../live-screen/LiveScreen';
 
 // Lightweight server type for fetching hub node id
 interface MinimalServerInfo {
@@ -67,14 +68,6 @@ const DeviceCard: React.FC<DeviceCardProps> = ({ device, liveView, onOpenControl
       return device.host.split(':')[1]?.replace('//', '') || 'Unknown location';
     }
   }, [device.host]);
-
-  // Small live preview stream (served by the farm when the live-view toggle is on).
-  const streamUrl = useMemo(
-    () =>
-      `${window.location.origin}/device-farm/api/live/${encodeURIComponent(device.udid)}` +
-      `?host=${encodeURIComponent(device.host)}&platform=${device.platform}`,
-    [device.udid, device.host, device.platform],
-  );
 
   const getStatusColor = (status: string): string => {
     if (!status) return 'text-gray-400 bg-gray-400/10';
@@ -152,11 +145,10 @@ const DeviceCard: React.FC<DeviceCardProps> = ({ device, liveView, onOpenControl
           className="relative my-1 flex justify-center bg-black/40 rounded-md overflow-hidden group"
           title="Open device control"
         >
-          <img
-            src={streamUrl}
+          <LiveScreen
+            device={device}
             alt={`${device.name || device.udid} live screen`}
             className="max-h-56 w-auto object-contain"
-            loading="lazy"
           />
           <span className="absolute inset-0 hidden group-hover:flex items-center justify-center bg-black/30 text-xs text-white font-medium">
             Open control

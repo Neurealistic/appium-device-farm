@@ -2,6 +2,7 @@ import { ChevronLeft, Circle, Home, Square, X } from 'lucide-react';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import DeviceFarmApiService from '../../api-service';
 import { IDevice } from '../../interfaces/IDevice';
+import LiveScreen from '../live-screen/LiveScreen';
 
 interface DeviceControlProps {
   device: IDevice;
@@ -42,16 +43,12 @@ const DeviceControl: React.FC<DeviceControlProps> = ({ device, onClose, onChange
   const mode: Mode = device.busy ? 'busy' : device.userBlocked ? 'mine' : 'idle';
   const controllable = mode === 'mine';
 
-  const imgRef = useRef<HTMLImageElement>(null);
+  const imgRef = useRef<HTMLElement>(null);
   const down = useRef<{ x: number; y: number; t: number } | null>(null);
   const typeBuf = useRef<string>('');
   const typeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [busyAction, setBusyAction] = useState(false);
-
-  const streamUrl =
-    `${origin()}/device-farm/api/live/${encodeURIComponent(device.udid)}` +
-    `?host=${encodeURIComponent(device.host)}&platform=${device.platform}`;
 
   // --- reserve / release via the existing farm endpoints ---
   const takeControl = async () => {
@@ -190,9 +187,9 @@ const DeviceControl: React.FC<DeviceControlProps> = ({ device, onClose, onChange
         <div className="flex flex-1 min-h-0">
           {/* Live screen */}
           <div className="flex-1 min-w-0 flex items-center justify-center bg-black p-3">
-            <img
+            <LiveScreen
               ref={imgRef}
-              src={streamUrl}
+              device={device}
               alt={`${device.name || device.udid} live screen`}
               tabIndex={0}
               onPointerDown={onPointerDown}

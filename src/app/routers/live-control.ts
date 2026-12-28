@@ -11,7 +11,7 @@
  * for a device on another node the request is forwarded to that node's server.
  */
 import { Request, Response, Router } from 'express';
-import { execFile, spawn } from 'child_process';
+import { execFile, spawn, ChildProcess } from 'child_process';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { promises as fsp } from 'fs';
@@ -27,6 +27,11 @@ const ADB =
 const XCRUN = process.env.DF_XCRUN || '/usr/bin/xcrun';
 const IDB = process.env.DF_IDB || 'idb';
 const FRAME_MS = Number(process.env.DF_FRAME_MS || 400);
+
+// Android low-latency H.264 live (device-side hardware encoder via `screenrecord`).
+const SR_BITRATE = process.env.DF_SR_BITRATE || '6000000';
+const SR_SEGMENT_S = Number(process.env.DF_SR_SEGMENT_S || 170); // < screenrecord's 180s hard cap
+const SR_MAXSIZE = Number(process.env.DF_SR_MAXSIZE || 900); // cap the long edge to keep latency low
 
 // Android keyevent map + iOS HID keycodes for the nav / editing keys.
 const ANDROID_KEYS: Record<string, string> = {
@@ -60,6 +65,18 @@ function dims(d: IDevice): { w: number; h: number } {
   const w = parseInt(String(d.width), 10);
   const h = parseInt(String(d.height), 10);
   return { w: w > 0 ? w : 0, h: h > 0 ? h : 0 };
+}
+
+const even = (n: number) => (n % 2 === 0 ? n : n - 1);
+
+// screenrecord --size, downscaled so the long edge <= SR_MAXSIZE (aspect preserved).
+function androidVideoSize(d: IDevice): string | null {
+  const { w, h } = dims(d);
+  if (!w || !h) return null;
+  const long = Math.max(w, h);
+  if (long <= SR_MAXSIZE) return `${even(w)}x${even(h)}`;
+  const s = SR_MAXSIZE / long;
+  return `${even(Math.round(w * s))}x${even(Math.round(h * s))}`;
 }
 
 // ---- screen capture (one PNG frame) ----
@@ -169,6 +186,126 @@ async function liveStream(req: Request, res: Response) {
   res.end();
 }
 
+// Android low-latency H.264 live stream: a continuous raw Annex-B elementary
+// stream over a chunked HTTP response. `screenrecord` caps a single capture at
+// 180s, so segments are chained back-to-back for the lifetime of the connection.
+async function liveH264Stream(req: Request, res: Response) {
+  const { udid } = req.params;
+  const host = req.query.host as string | undefined;
+  const device = await getDevice({ udid: [udid], filterByHost: host });
+  if (!device) return res.status(404).send('device not found');
+  if (device.platform !== 'android') return res.status(501).send('h264 live is android-only');
+
+  // forward to the owning node if the device is remote
+  if (device.nodeId !== DevicePlugin.NODE_ID) {
+    try {
+      const upstream = await axios.get(
+        `${device.host}/device-farm/api/live-h264/${encodeURIComponent(udid)}?host=${encodeURIComponent(device.host)}`,
+        { responseType: 'stream' },
+      );
+      res.setHeader('Content-Type', upstream.headers['content-type'] || 'video/h264');
+      upstream.data.pipe(res);
+    } catch (e: any) {
+      res.status(502).send(`live-h264 forward failed: ${e.message}`);
+    }
+    return;
+  }
+
+  const size = androidVideoSize(device);
+  res.writeHead(200, {
+    'Content-Type': 'video/h264',
+    'Cache-Control': 'no-cache, no-store, must-revalidate',
+    Pragma: 'no-cache',
+    Connection: 'close',
+  });
+
+  let alive = true;
+  let child: ChildProcess | null = null;
+  const stop = () => {
+    alive = false;
+    if (child) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* noop */
+      }
+      child = null;
+    }
+  };
+  req.on('close', stop);
+  res.on('error', stop);
+
+  const spawnSegment = () => {
+    if (!alive) return;
+    const args = [
+      '-s', device.udid, 'exec-out', 'screenrecord',
+      '--output-format=h264', '--bit-rate', SR_BITRATE, '--time-limit', String(SR_SEGMENT_S),
+    ];
+    if (size) args.push('--size', size);
+    args.push('-');
+
+    const c = spawn(ADB, args);
+    child = c;
+    if (!c.stdout) {
+      log.warn(`screenrecord produced no stdout for ${udid}`);
+      stop();
+      res.end();
+      return;
+    }
+    c.stdout.on('data', (b: Buffer) => {
+      if (!alive) return;
+      if (!res.write(b)) {
+        c.stdout!.pause();
+        res.once('drain', () => alive && c.stdout!.resume());
+      }
+    });
+    c.stderr?.on('data', () => {
+      /* screenrecord prints status to stderr; ignore */
+    });
+    c.on('close', () => {
+      if (child === c) child = null;
+      if (alive) setTimeout(spawnSegment, 40); // chain to dodge the 180s cap
+    });
+    c.on('error', (e: any) => {
+      log.warn(`screenrecord failed for ${udid}: ${e.message}`);
+      if (alive) setTimeout(spawnSegment, 500);
+    });
+  };
+  spawnSegment();
+}
+
+// One current-screen PNG — used as the instant "poster" frame for the H.264 view,
+// since screenrecord only emits on change (a static screen would otherwise be blank).
+async function snapshot(req: Request, res: Response) {
+  const { udid } = req.params;
+  const host = req.query.host as string | undefined;
+  const device = await getDevice({ udid: [udid], filterByHost: host });
+  if (!device) return res.status(404).send('device not found');
+
+  if (device.nodeId !== DevicePlugin.NODE_ID) {
+    try {
+      const up = await axios.get(
+        `${device.host}/device-farm/api/snapshot/${encodeURIComponent(udid)}?host=${encodeURIComponent(device.host)}`,
+        { responseType: 'arraybuffer' },
+      );
+      res.setHeader('Content-Type', 'image/png');
+      res.end(Buffer.from(up.data));
+    } catch (e: any) {
+      res.status(502).send(`snapshot forward failed: ${e.message}`);
+    }
+    return;
+  }
+
+  try {
+    const png = await captureFrame(device);
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'no-store');
+    res.end(png);
+  } catch (e: any) {
+    res.status(500).send(`snapshot failed: ${e.message}`);
+  }
+}
+
 async function controlAction(req: Request, res: Response) {
   const { udid, action } = req.params;
   const host = req.query.host as string | undefined;
@@ -198,6 +335,8 @@ async function controlAction(req: Request, res: Response) {
 
 function register(router: Router) {
   router.get('/live/:udid', liveStream);
+  router.get('/live-h264/:udid', liveH264Stream);
+  router.get('/snapshot/:udid', snapshot);
   router.post('/control/:udid/:action', controlAction);
 }
 
