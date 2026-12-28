@@ -23,8 +23,9 @@ function assignRef(ref: React.ForwardedRef<HTMLElement>, el: HTMLElement | null)
 
 /**
  * One live-screen element for a device.
- *   - Android + WebCodecs  -> a <canvas> fed by a low-latency H.264 stream.
- *   - iOS / no WebCodecs   -> the MJPEG screenshot stream in an <img> (fallback).
+ *   - Android / iOS + WebCodecs -> a <canvas> fed by a low-latency H.264 stream
+ *     (Android via `screenrecord`, iOS via `idb video-stream`).
+ *   - no WebCodecs / other       -> the MJPEG screenshot stream in an <img> (fallback).
  * The ref is forwarded to whichever element is rendered, so callers can measure
  * it (getBoundingClientRect) and attach pointer/keyboard handlers uniformly.
  */
@@ -32,7 +33,9 @@ const LiveScreen = forwardRef<HTMLElement, LiveScreenProps>(function LiveScreen(
   { device, className, alt, ...rest },
   ref,
 ) {
-  const useH264 = device.platform === 'android' && hasWebCodecs() && !device.offline;
+  const h264Platform =
+    device.platform === 'android' || device.platform === 'ios' || device.platform === 'tvos';
+  const useH264 = h264Platform && hasWebCodecs() && !device.offline;
 
   const mjpegUrl =
     `${origin()}/device-farm/api/live/${encodeURIComponent(device.udid)}` +

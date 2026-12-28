@@ -12,6 +12,7 @@
  */
 import { Request, Response, Router } from 'express';
 import { execFile, spawn, ChildProcess } from 'child_process';
+import net from 'net';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import { promises as fsp } from 'fs';
@@ -32,6 +33,82 @@ const FRAME_MS = Number(process.env.DF_FRAME_MS || 400);
 const SR_BITRATE = process.env.DF_SR_BITRATE || '6000000';
 const SR_SEGMENT_S = Number(process.env.DF_SR_SEGMENT_S || 170); // < screenrecord's 180s hard cap
 const SR_MAXSIZE = Number(process.env.DF_SR_MAXSIZE || 900); // cap the long edge to keep latency low
+
+// iOS low-latency H.264 live via `idb video-stream` (continuous, no 180s cap).
+const IOS_SCALE = process.env.DF_IOS_SCALE || '0.5'; // source scale factor (0-1) to keep latency low
+const IOS_FPS = process.env.DF_IOS_FPS ?? '30'; // fixed fps for smooth video; '' or '0' => idb dynamic fps
+const IDB_COMPANION = process.env.DF_IDB_COMPANION || 'idb_companion';
+const IOS_COMPANION_IDLE = Number(process.env.DF_IOS_COMPANION_IDLE || 1800); // companion self-exits when idle
+
+// idb's CLI talks to a per-udid `idb_companion` gRPC server over a unix socket; it does
+// NOT auto-spawn one, and a dead companion leaves a stale socket that refuses connections.
+// So before any idb stream/control we make sure a live companion owns that socket. The
+// socket dir is HARD-CODED by the idb CLI to /tmp/idb (NOT os.tmpdir(), which is
+// /var/folders/.../T on macOS), so the companion must bind exactly there.
+const IDB_SOCK_DIR = process.env.DF_IDB_SOCK_DIR || '/tmp/idb';
+const companionSock = (udid: string) => join(IDB_SOCK_DIR, `${udid}_companion.sock`);
+const companions = new Map<string, ChildProcess>();
+const companionLocks = new Map<string, Promise<void>>();
+
+function sockLive(path: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const s = net.connect(path);
+    let settled = false;
+    const done = (v: boolean) => {
+      if (settled) return;
+      settled = true;
+      try {
+        s.destroy();
+      } catch {
+        /* noop */
+      }
+      resolve(v);
+    };
+    s.once('connect', () => done(true));
+    s.once('error', () => done(false));
+    setTimeout(() => done(false), 800);
+  });
+}
+
+async function ensureIosCompanion(udid: string): Promise<void> {
+  const sock = companionSock(udid);
+  if (await sockLive(sock)) return;
+  const inflight = companionLocks.get(udid);
+  if (inflight) {
+    await inflight;
+    return;
+  }
+  const task = (async () => {
+    if (await sockLive(sock)) return;
+    try {
+      await fsp.mkdir(IDB_SOCK_DIR, { recursive: true }); // idb CLI won't create it
+      await fsp.rm(sock, { force: true }); // clear the stale socket so the companion can bind
+    } catch {
+      /* noop */
+    }
+    const c = spawn(
+      IDB_COMPANION,
+      ['--udid', udid, '--grpc-domain-sock', sock, '--idle-shutdown-time', String(IOS_COMPANION_IDLE)],
+      { stdio: 'ignore' },
+    );
+    companions.set(udid, c);
+    c.on('exit', () => {
+      if (companions.get(udid) === c) companions.delete(udid);
+    });
+    c.on('error', (e: any) => log.warn(`idb_companion failed for ${udid}: ${e.message}`));
+    for (let i = 0; i < 40; i++) {
+      if (await sockLive(sock)) return;
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    log.warn(`idb_companion for ${udid} did not come up in time`);
+  })();
+  companionLocks.set(udid, task);
+  try {
+    await task;
+  } finally {
+    companionLocks.delete(udid);
+  }
+}
 
 // Android keyevent map + iOS HID keycodes for the nav / editing keys.
 const ANDROID_KEYS: Record<string, string> = {
@@ -186,15 +263,18 @@ async function liveStream(req: Request, res: Response) {
   res.end();
 }
 
-// Android low-latency H.264 live stream: a continuous raw Annex-B elementary
-// stream over a chunked HTTP response. `screenrecord` caps a single capture at
-// 180s, so segments are chained back-to-back for the lifetime of the connection.
+// Low-latency H.264 live stream: a continuous raw Annex-B elementary stream over a
+// chunked HTTP response, decoded in the browser by the WebCodecs player. Android uses
+// the device-side `screenrecord` encoder (whose single capture caps at 180s, so
+// segments are chained back-to-back); iOS/tvOS uses `idb video-stream --format h264`
+// (continuous, no cap). Any other platform has no H.264 path and uses the MJPEG stream.
 async function liveH264Stream(req: Request, res: Response) {
   const { udid } = req.params;
   const host = req.query.host as string | undefined;
   const device = await getDevice({ udid: [udid], filterByHost: host });
   if (!device) return res.status(404).send('device not found');
-  if (device.platform !== 'android') return res.status(501).send('h264 live is android-only');
+  if (device.platform !== 'android' && !isIos(device))
+    return res.status(501).send('h264 live is android/ios-only');
 
   // forward to the owning node if the device is remote
   if (device.nodeId !== DevicePlugin.NODE_ID) {
@@ -211,7 +291,6 @@ async function liveH264Stream(req: Request, res: Response) {
     return;
   }
 
-  const size = androidVideoSize(device);
   res.writeHead(200, {
     'Content-Type': 'video/h264',
     'Cache-Control': 'no-cache, no-store, must-revalidate',
@@ -235,19 +314,19 @@ async function liveH264Stream(req: Request, res: Response) {
   req.on('close', stop);
   res.on('error', stop);
 
-  const spawnSegment = () => {
-    if (!alive) return;
-    const args = [
-      '-s', device.udid, 'exec-out', 'screenrecord',
-      '--output-format=h264', '--bit-rate', SR_BITRATE, '--time-limit', String(SR_SEGMENT_S),
-    ];
-    if (size) args.push('--size', size);
-    args.push('-');
-
-    const c = spawn(ADB, args);
+  // Pipe one encoder process's Annex-B stdout to the response with backpressure,
+  // then relaunch it (segment chain on Android, reconnect on iOS) when it ends.
+  const attach = (c: ChildProcess, relaunch: () => void) => {
     child = c;
+    let finished = false;
+    const finish = () => {
+      if (finished) return;
+      finished = true;
+      if (child === c) child = null;
+      if (alive) relaunch();
+    };
     if (!c.stdout) {
-      log.warn(`screenrecord produced no stdout for ${udid}`);
+      log.warn(`live-h264 produced no stdout for ${udid}`);
       stop();
       res.end();
       return;
@@ -260,18 +339,44 @@ async function liveH264Stream(req: Request, res: Response) {
       }
     });
     c.stderr?.on('data', () => {
-      /* screenrecord prints status to stderr; ignore */
+      /* encoders print status to stderr; ignore */
     });
-    c.on('close', () => {
-      if (child === c) child = null;
-      if (alive) setTimeout(spawnSegment, 40); // chain to dodge the 180s cap
-    });
+    c.on('close', finish);
     c.on('error', (e: any) => {
-      log.warn(`screenrecord failed for ${udid}: ${e.message}`);
-      if (alive) setTimeout(spawnSegment, 500);
+      log.warn(`live-h264 encoder failed for ${udid}: ${e.message}`);
+      finish();
     });
   };
-  spawnSegment();
+
+  if (device.platform === 'android') {
+    const size = androidVideoSize(device);
+    const spawnSegment = () => {
+      if (!alive) return;
+      const args = [
+        '-s', device.udid, 'exec-out', 'screenrecord',
+        '--output-format=h264', '--bit-rate', SR_BITRATE, '--time-limit', String(SR_SEGMENT_S),
+      ];
+      if (size) args.push('--size', size);
+      args.push('-');
+      attach(spawn(ADB, args), () => setTimeout(spawnSegment, 40)); // chain to dodge the 180s cap
+    };
+    spawnSegment();
+  } else {
+    // iOS/tvOS: idb streams continuous H.264 to stdout (no 180s cap); reconnect on drop.
+    // PYTHONUNBUFFERED is required: idb is a Python CLI that block-buffers stdout when it
+    // is a pipe (not a TTY), so without it the encoded bytes never reach the socket.
+    await ensureIosCompanion(device.udid); // idb needs a live companion to stream from
+    if (!alive) return; // client may have left during companion warm-up
+    const spawnIosStream = () => {
+      if (!alive) return;
+      const args = ['video-stream', '--format', 'h264', '--scale-factor', IOS_SCALE];
+      if (IOS_FPS && IOS_FPS !== '0') args.push('--fps', IOS_FPS);
+      args.push('--udid', device.udid);
+      const c = spawn(IDB, args, { env: { ...process.env, PYTHONUNBUFFERED: '1' } });
+      attach(c, () => setTimeout(spawnIosStream, 800));
+    };
+    spawnIosStream();
+  }
 }
 
 // One current-screen PNG — used as the instant "poster" frame for the H.264 view,
@@ -325,6 +430,7 @@ async function controlAction(req: Request, res: Response) {
   }
 
   try {
+    if (isIos(device)) await ensureIosCompanion(device.udid); // idb ui needs a live companion
     await controlDevice(device, action, req.body || {});
     res.json({ success: true });
   } catch (e: any) {
