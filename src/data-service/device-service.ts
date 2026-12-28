@@ -109,16 +109,21 @@ export async function addNewDevice(devices: IDevice[], host?: string): Promise<I
     })
     .filter((device) => savedDevices.some((savedDevice) => savedDevice.id === device.id));
 
-  await prisma.device.updateMany({
-    where: {
-      id: {
-        in: alreadyAddedDevices.map((d) => generateDeviceId(d)),
-      },
-    },
-    data: {
-      isActive: true,
-    },
-  });
+  // Refresh mutable details (name/version) for devices already in the DB, so a
+  // name persisted by an older/buggy discovery (e.g. a garbled bluetooth parse)
+  // self-heals on the next boot instead of sticking forever.
+  await Promise.all(
+    alreadyAddedDevices.map((device) =>
+      prisma.device.update({
+        where: { id: generateDeviceId(device) },
+        data: {
+          isActive: true,
+          ...(device.name ? { name: device.name } : {}),
+          ...(device.sdk ? { version: device.sdk } : {}),
+        },
+      }),
+    ),
+  );
 
   await prisma.device.createMany({
     data: devicesToAdd,

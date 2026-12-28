@@ -662,7 +662,13 @@ export default class AndroidDeviceManager implements IDeviceManager {
     isRealDevice: boolean,
   ): Promise<string | undefined> => {
     const props = isRealDevice
-      ? ['ro.vendor.oplus.market.name', 'ro.display.series', 'ro.product.name']
+      ? [
+          'ro.product.marketname',
+          'ro.vendor.oplus.market.name',
+          'ro.display.series',
+          'ro.product.model',
+          'ro.product.name',
+        ]
       : ['ro.kernel.qemu.avd_name', 'ro.boot.qemu.avd_name'];
 
     let deviceName;
@@ -687,11 +693,18 @@ export default class AndroidDeviceManager implements IDeviceManager {
       '1',
     ]);
 
-    if (!deviceName || (deviceName && deviceName.trim() === '')) {
-      // If the device name is null or empty, try to get it from the product name.
+    deviceName = deviceName?.trim();
+
+    // The bluetooth dumpsys parse is fragile: on newer Android the first `name:`
+    // line is an unset field like "Player name: <>", which `cut -c9-` turns into
+    // garbage ("er name: <>"). Reject empty / placeholder values and fall back to
+    // a product property (e.g. ro.product.model = "Pixel 8 Pro").
+    if (!deviceName || deviceName.includes('<>')) {
+      deviceName = undefined;
       for (const prop of props) {
-        deviceName = await this.getDeviceProperty(adbInstance, udid, prop);
-        if (deviceName && deviceName.trim() !== '') {
+        const value = await this.getDeviceProperty(adbInstance, udid, prop);
+        if (value && value.trim() !== '') {
+          deviceName = value.trim();
           break;
         }
       }
