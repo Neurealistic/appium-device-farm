@@ -4,6 +4,7 @@ import DeviceFarmApiService from '../../api-service';
 import { IDevice } from '../../interfaces/IDevice';
 import LiveScreen from '../live-screen/LiveScreen';
 import LogsPanel from './LogsPanel';
+import NetworkPanel from './NetworkPanel';
 
 type DevTool = 'logs' | 'network';
 
@@ -251,6 +252,7 @@ const DeviceControl: React.FC<DeviceControlProps> = ({ device, onClose, onChange
 
           {/* DevTools details panel (opens on the right when a tool is picked) */}
           {tool === 'logs' && <LogsPanel device={device} onClose={() => setTool(null)} />}
+          {tool === 'network' && <NetworkPanel device={device} onClose={() => setTool(null)} />}
 
           {/* Right rail */}
           <div className="w-64 shrink-0 border-l border-gray-800 flex flex-col">
@@ -297,13 +299,17 @@ const DeviceControl: React.FC<DeviceControlProps> = ({ device, onClose, onChange
                   <FileText className="w-3.5 h-3.5" />
                   App logs
                 </button>
-                <div
-                  className="flex items-center gap-2 px-2 py-1.5 rounded bg-gray-800 text-xs text-gray-300 opacity-50"
+                <button
+                  onClick={() => setTool((t) => (t === 'network' ? null : 'network'))}
+                  className={`flex items-center gap-2 px-2 py-1.5 rounded text-xs ${
+                    tool === 'network'
+                      ? 'bg-gray-700 text-white ring-1 ring-emerald-500/50'
+                      : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
+                  }`}
                 >
                   <Network className="w-3.5 h-3.5" />
                   Network capture
-                  <span className="ml-auto text-[10px] text-gray-500">soon</span>
-                </div>
+                </button>
                 <div
                   className="flex items-center gap-2 px-2 py-1.5 rounded bg-gray-800 text-xs text-gray-300 opacity-50"
                 >

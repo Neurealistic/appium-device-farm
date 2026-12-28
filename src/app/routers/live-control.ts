@@ -13,7 +13,7 @@
 import { Request, Response, Router } from 'express';
 import { execFile, spawn, ChildProcess } from 'child_process';
 import net from 'net';
-import { tmpdir } from 'os';
+import { homedir, tmpdir } from 'os';
 import { join } from 'path';
 import { promises as fsp } from 'fs';
 import axios from 'axios';
@@ -574,12 +574,267 @@ async function logStream(req: Request, res: Response) {
   });
 }
 
+// ---- network capture (mitmproxy) ----
+// Capture a device's HTTP(S) traffic by proxying it through a per-device `mitmdump`.
+// A tiny mitmproxy addon prints each completed flow as one JSON line to stdout; the
+// farm buffers recent flows and broadcasts them (plus the buffer on connect) over SSE.
+// On Android the device's global HTTP proxy is pointed at the host automatically and
+// restored on stop. Decrypting HTTPS needs the mitmproxy CA trusted on the device
+// (one-time, manual on modern Android) — see /netcap/:udid/ca-push.
+const MITMDUMP = process.env.DF_MITMDUMP || 'mitmdump';
+const NETCAP_PORT_BASE = Number(process.env.DF_NETCAP_PORT || 8899);
+const NETCAP_MAX_FLOWS = Number(process.env.DF_NETCAP_MAX_FLOWS || 2000);
+const MITM_CA = join(homedir(), '.mitmproxy', 'mitmproxy-ca-cert.cer');
+
+// mitmproxy addon: emit one JSON line per completed/failed flow (headers + metadata,
+// no bodies). `print(..., flush=True)` keeps stdout line-buffered so the farm sees each
+// flow immediately.
+const MITM_ADDON = `
+import json
+from mitmproxy import http
+
+def emit(o):
+    print(json.dumps(o), flush=True)
+
+def summarize(flow, status, err=""):
+    r = flow.request
+    resp = flow.response
+    return {
+        "type": "flow",
+        "id": flow.id,
+        "method": r.method,
+        "scheme": r.scheme,
+        "host": r.pretty_host,
+        "path": r.path,
+        "url": r.pretty_url,
+        "status": status,
+        "mime": (resp.headers.get("content-type", "").split(";")[0] if resp else ""),
+        "reqSize": len(r.raw_content or b""),
+        "respSize": len(resp.raw_content or b"") if resp else 0,
+        "ms": int(((resp.timestamp_end or r.timestamp_start) - r.timestamp_start) * 1000) if resp and resp.timestamp_end else None,
+        "ts": r.timestamp_start,
+        "reqHeaders": dict(r.headers),
+        "respHeaders": dict(resp.headers) if resp else {},
+        "error": err,
+    }
+
+class Emit:
+    def response(self, flow):
+        emit(summarize(flow, flow.response.status_code))
+    def error(self, flow):
+        if getattr(flow, "request", None) is not None:
+            emit(summarize(flow, 0, str(getattr(flow, "error", ""))))
+
+addons = [Emit()]
+`;
+
+interface NetFlow {
+  id: string;
+  method: string;
+  url: string;
+  host: string;
+  path: string;
+  status: number;
+  mime?: string;
+  reqSize: number;
+  respSize: number;
+  ms?: number | null;
+  ts: number;
+  reqHeaders?: Record<string, string>;
+  respHeaders?: Record<string, string>;
+  error?: string;
+}
+interface Capture {
+  proc: ChildProcess;
+  port: number;
+  flows: NetFlow[];
+  clients: Set<Response>;
+  proxyUdid?: string;
+  buf: string;
+}
+const captures = new Map<string, Capture>();
+let netcapAddonPath: string | null = null;
+let netcapOffset = 0;
+
+async function ensureMitmAddon(): Promise<string> {
+  if (netcapAddonPath) return netcapAddonPath;
+  const p = join(tmpdir(), 'df-mitm-emit.py');
+  await fsp.writeFile(p, MITM_ADDON);
+  netcapAddonPath = p;
+  return p;
+}
+
+const hostIpOf = (device: IDevice): string => {
+  try {
+    return new URL(device.host).hostname;
+  } catch {
+    return String(device.host).replace(/^https?:\/\//, '').split(':')[0];
+  }
+};
+
+function broadcast(cap: Capture, obj: unknown) {
+  const line = `data: ${JSON.stringify(obj)}\n\n`;
+  for (const c of cap.clients) {
+    try {
+      c.write(line);
+    } catch {
+      /* noop */
+    }
+  }
+}
+
+async function netcapStart(req: Request, res: Response) {
+  const { udid } = req.params;
+  const host = req.query.host as string | undefined;
+  const device = await getDevice({ udid: [udid], filterByHost: host });
+  if (!device) return res.status(404).json({ error: 'device not found' });
+  if (device.nodeId !== DevicePlugin.NODE_ID)
+    return res.status(501).json({ error: 'network capture runs on the device-owning node only' });
+
+  const existing = captures.get(udid);
+  if (existing) return res.json({ running: true, port: existing.port, proxy: existing.proxyUdid ? `${hostIpOf(device)}:${existing.port}` : null });
+
+  const port = NETCAP_PORT_BASE + (netcapOffset++ % 100);
+  const addon = await ensureMitmAddon();
+  const proc = spawn(MITMDUMP, ['-q', '--listen-host', '0.0.0.0', '-p', String(port), '-s', addon], {
+    env: { ...process.env, PYTHONUNBUFFERED: '1' },
+  });
+  const cap: Capture = { proc, port, flows: [], clients: new Set(), buf: '' };
+  captures.set(udid, cap);
+
+  proc.stdout?.on('data', (b: Buffer) => {
+    cap.buf += b.toString('utf8');
+    const lines = cap.buf.split('\n');
+    cap.buf = lines.pop() || '';
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      let flow: NetFlow;
+      try {
+        flow = JSON.parse(line);
+      } catch {
+        continue; // mitmproxy's own noise -> ignore
+      }
+      if ((flow as any).type !== 'flow') continue;
+      cap.flows.push(flow);
+      if (cap.flows.length > NETCAP_MAX_FLOWS) cap.flows.shift();
+      broadcast(cap, flow);
+    }
+  });
+  proc.stderr?.on('data', () => {
+    /* mitmproxy status -> ignore */
+  });
+  proc.on('close', () => {
+    if (captures.get(udid) === cap) captures.delete(udid);
+    for (const c of cap.clients) {
+      try {
+        c.write(`event: status\ndata: ${JSON.stringify({ running: false })}\n\n`);
+      } catch {
+        /* noop */
+      }
+    }
+  });
+  proc.on('error', (e: any) => log.warn(`mitmdump failed for ${udid}: ${e.message}`));
+
+  // Point the device at the proxy (Android: global http_proxy). iOS needs a manual
+  // Wi-Fi proxy on the simulator/device, so we only report the proxy to set.
+  let proxy: string | null = null;
+  const ip = hostIpOf(device);
+  if (device.platform === 'android') {
+    try {
+      await execP(ADB, ['-s', udid, 'shell', 'settings', 'put', 'global', 'http_proxy', `${ip}:${port}`]);
+      cap.proxyUdid = udid;
+      proxy = `${ip}:${port}`;
+    } catch (e: any) {
+      log.warn(`failed to set proxy on ${udid}: ${e.message}`);
+    }
+  }
+  res.json({ running: true, port, proxy, hostIp: ip, platform: device.platform });
+}
+
+async function netcapStop(req: Request, res: Response) {
+  const { udid } = req.params;
+  const cap = captures.get(udid);
+  if (!cap) return res.json({ running: false });
+  if (cap.proxyUdid) {
+    try {
+      await execP(ADB, ['-s', udid, 'shell', 'settings', 'put', 'global', 'http_proxy', ':0']);
+    } catch {
+      /* best-effort restore */
+    }
+  }
+  try {
+    cap.proc.kill('SIGKILL');
+  } catch {
+    /* noop */
+  }
+  captures.delete(udid);
+  for (const c of cap.clients) {
+    try {
+      c.write(`event: status\ndata: ${JSON.stringify({ running: false })}\n\n`);
+    } catch {
+      /* noop */
+    }
+  }
+  res.json({ running: false });
+}
+
+function netcapStatus(req: Request, res: Response) {
+  const cap = captures.get(req.params.udid);
+  res.json({ running: !!cap, port: cap?.port, flows: cap?.flows.length || 0, caReady: true });
+}
+
+function netcapStream(req: Request, res: Response) {
+  const { udid } = req.params;
+  sseInit(res);
+  const cap = captures.get(udid);
+  res.write(`event: status\ndata: ${JSON.stringify({ running: !!cap, port: cap?.port })}\n\n`);
+  if (cap) {
+    for (const f of cap.flows) res.write(`data: ${JSON.stringify(f)}\n\n`);
+    cap.clients.add(res);
+  }
+  const ping = setInterval(() => res.write(': ping\n\n'), 15000);
+  const done = () => {
+    clearInterval(ping);
+    captures.get(udid)?.clients.delete(res);
+  };
+  req.on('close', done);
+  res.on('error', done);
+}
+
+// Push the mitmproxy CA to the device so a human can install it as a user cert
+// (Settings -> Security -> Install a certificate -> CA certificate). Android only.
+async function netcapCaPush(req: Request, res: Response) {
+  const { udid } = req.params;
+  const host = req.query.host as string | undefined;
+  const device = await getDevice({ udid: [udid], filterByHost: host });
+  if (!device) return res.status(404).json({ error: 'device not found' });
+  if (device.platform !== 'android')
+    return res.status(400).json({ error: 'ca-push is Android-only; set the Wi-Fi proxy + trust the CA manually on iOS' });
+  try {
+    await fsp.access(MITM_CA);
+  } catch {
+    return res.status(404).json({ error: 'mitmproxy CA not found — run a capture once to generate it' });
+  }
+  const dest = '/sdcard/Download/mitmproxy-ca.cer';
+  try {
+    await execP(ADB, ['-s', udid, 'push', MITM_CA, dest]);
+    res.json({ ok: true, dest, hint: 'Install it: Settings → Security → Install a certificate → CA certificate' });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+}
+
 function register(router: Router) {
   router.get('/live/:udid', liveStream);
   router.get('/live-h264/:udid', liveH264Stream);
   router.get('/snapshot/:udid', snapshot);
   router.post('/control/:udid/:action', controlAction);
   router.get('/logs/:udid', logStream);
+  router.get('/netcap/:udid/status', netcapStatus);
+  router.get('/netcap/:udid/stream', netcapStream);
+  router.post('/netcap/:udid/start', netcapStart);
+  router.post('/netcap/:udid/stop', netcapStop);
+  router.post('/netcap/:udid/ca-push', netcapCaPush);
 }
 
 export default { register };
