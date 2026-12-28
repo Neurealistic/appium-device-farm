@@ -39,13 +39,14 @@ const LogsPanel: React.FC<Props> = ({ device, onClose }) => {
   const [pkg, setPkg] = useState('');
   const [active, setActive] = useState<Set<string>>(new Set(LEVELS));
   const [paused, setPaused] = useState(false);
-  const [autoscroll, setAutoscroll] = useState(true);
+  const [stick, setStick] = useState(true);
   const [connected, setConnected] = useState(false);
 
   const seq = useRef(0);
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
   const scrollRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
 
   // (re)connect the SSE stream when the device or the server-side package filter changes.
   useEffect(() => {
@@ -81,10 +82,26 @@ const LogsPanel: React.FC<Props> = ({ device, onClose }) => {
     );
   }, [lines, query, active]);
 
-  // autoscroll to the newest line
+  // Stick to the newest line only while the view is already at the bottom (DevTools-style follow).
   useEffect(() => {
-    if (autoscroll && scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-  }, [shown.length, autoscroll]);
+    const el = scrollRef.current;
+    if (stickRef.current && el) el.scrollTop = el.scrollHeight;
+  }, [shown.length]);
+
+  const onScroll = () => {
+    const el = scrollRef.current;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+    stickRef.current = atBottom;
+    setStick((s) => (s === atBottom ? s : atBottom));
+  };
+
+  const jumpToBottom = () => {
+    const el = scrollRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+    stickRef.current = true;
+    setStick(true);
+  };
 
   const toggleLevel = (lv: string) =>
     setActive((s) => {
@@ -111,9 +128,9 @@ const LogsPanel: React.FC<Props> = ({ device, onClose }) => {
             {paused ? <Play className="w-4 h-4" /> : <Pause className="w-4 h-4" />}
           </button>
           <button
-            className={`${iconBtn} ${autoscroll ? 'text-emerald-400' : ''}`}
-            title="Auto-scroll"
-            onClick={() => setAutoscroll((a) => !a)}
+            className={`${iconBtn} ${stick ? 'text-emerald-400' : ''}`}
+            title={stick ? 'Following newest — scroll up to pause' : 'Jump to newest & follow'}
+            onClick={jumpToBottom}
           >
             <ArrowDownToLine className="w-4 h-4" />
           </button>
@@ -167,7 +184,7 @@ const LogsPanel: React.FC<Props> = ({ device, onClose }) => {
       </div>
 
       {/* log body */}
-      <div ref={scrollRef} className="flex-1 min-h-0 overflow-auto font-mono text-[11px] leading-[1.45] p-2">
+      <div ref={scrollRef} onScroll={onScroll} className="flex-1 min-h-0 overflow-auto font-mono text-[11px] leading-[1.45] p-2">
         {shown.length === 0 ? (
           <div className="text-gray-600 text-xs p-2">
             {lines.length === 0 ? 'Waiting for log output…' : 'No lines match the filter.'}

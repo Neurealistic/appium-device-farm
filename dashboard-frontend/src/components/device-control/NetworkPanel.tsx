@@ -1,4 +1,4 @@
-import { ChevronLeft, CircleStop, Play, Search, ShieldCheck, Trash2, X } from 'lucide-react';
+import { ArrowDownToLine, ChevronLeft, CircleStop, Play, Search, ShieldCheck, Trash2, X } from 'lucide-react';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { IDevice } from '../../interfaces/IDevice';
 
@@ -128,6 +128,9 @@ const NetworkPanel: React.FC<Props> = ({ device, onClose }) => {
   const esRef = useRef<EventSource | null>(null);
   const seen = useRef<Set<string>>(new Set());
   const isAndroid = device.platform === 'android';
+  const listRef = useRef<HTMLDivElement>(null);
+  const stickRef = useRef(true);
+  const [stick, setStick] = useState(true);
 
   const openStream = () => {
     esRef.current?.close();
@@ -207,6 +210,27 @@ const NetworkPanel: React.FC<Props> = ({ device, onClose }) => {
 
   const shown = useMemo(() => (query.trim() ? flows.filter((f) => matchFlow(f, query)) : flows), [flows, query]);
 
+  // Stick to the newest row only while the list is already scrolled to the bottom.
+  useEffect(() => {
+    const el = listRef.current;
+    if (stickRef.current && el && !selected) el.scrollTop = el.scrollHeight;
+  }, [shown.length, selected]);
+
+  const onScroll = () => {
+    const el = listRef.current;
+    if (!el) return;
+    const atBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 24;
+    stickRef.current = atBottom;
+    setStick((s) => (s === atBottom ? s : atBottom));
+  };
+
+  const jumpToBottom = () => {
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+    stickRef.current = true;
+    setStick(true);
+  };
+
   const iconBtn = 'p-1.5 rounded text-gray-400 hover:text-white hover:bg-gray-700 disabled:opacity-40';
 
   return (
@@ -241,6 +265,13 @@ const NetworkPanel: React.FC<Props> = ({ device, onClose }) => {
               <ShieldCheck className="w-4 h-4" />
             </button>
           )}
+          <button
+            className={`${iconBtn} ${stick ? 'text-emerald-400' : ''}`}
+            title={stick ? 'Following newest — scroll up to pause' : 'Jump to newest & follow'}
+            onClick={jumpToBottom}
+          >
+            <ArrowDownToLine className="w-4 h-4" />
+          </button>
           <button className={iconBtn} title="Clear" onClick={clear}>
             <Trash2 className="w-4 h-4" />
           </button>
@@ -294,7 +325,7 @@ const NetworkPanel: React.FC<Props> = ({ device, onClose }) => {
           </div>
         </div>
       ) : (
-        <div className="flex-1 min-h-0 overflow-auto">
+        <div ref={listRef} onScroll={onScroll} className="flex-1 min-h-0 overflow-auto">
           {shown.length === 0 ? (
             <div className="text-gray-600 text-xs p-4 text-center">
               {!running && flows.length === 0
