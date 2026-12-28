@@ -1,8 +1,11 @@
-import { ChevronLeft, Circle, Home, Square, X } from 'lucide-react';
+import { ChevronLeft, FileText, Home, Network, Square, Video, X } from 'lucide-react';
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import DeviceFarmApiService from '../../api-service';
 import { IDevice } from '../../interfaces/IDevice';
 import LiveScreen from '../live-screen/LiveScreen';
+import LogsPanel from './LogsPanel';
+
+type DevTool = 'logs' | 'network';
 
 interface DeviceControlProps {
   device: IDevice;
@@ -49,6 +52,7 @@ const DeviceControl: React.FC<DeviceControlProps> = ({ device, onClose, onChange
   const typeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [busyAction, setBusyAction] = useState(false);
+  const [tool, setTool] = useState<DevTool | null>(null);
 
   // --- reserve / release via the existing farm endpoints ---
   const takeControl = async () => {
@@ -154,7 +158,11 @@ const DeviceControl: React.FC<DeviceControlProps> = ({ device, onClose, onChange
       className="fixed inset-0 z-[100] bg-black/70 flex items-center justify-center p-4"
       onMouseDown={(e) => e.target === e.currentTarget && onClose()}
     >
-      <div className="bg-gray-900 rounded-lg shadow-2xl w-full max-w-5xl max-h-[92vh] overflow-hidden flex flex-col">
+      <div
+        className={`bg-gray-900 rounded-lg shadow-2xl w-full max-h-[92vh] overflow-hidden flex flex-col transition-[max-width] ${
+          tool ? 'max-w-[95rem]' : 'max-w-5xl'
+        }`}
+      >
         {/* Header */}
         <div className="flex items-center justify-between px-5 py-3 border-b border-gray-800">
           <div className="flex items-center gap-3">
@@ -241,6 +249,9 @@ const DeviceControl: React.FC<DeviceControlProps> = ({ device, onClose, onChange
             </div>
           </div>
 
+          {/* DevTools details panel (opens on the right when a tool is picked) */}
+          {tool === 'logs' && <LogsPanel device={device} onClose={() => setTool(null)} />}
+
           {/* Right rail */}
           <div className="w-64 shrink-0 border-l border-gray-800 flex flex-col">
             <div className="p-3 flex flex-col gap-2">
@@ -271,20 +282,35 @@ const DeviceControl: React.FC<DeviceControlProps> = ({ device, onClose, onChange
               </p>
             </div>
 
-            {/* Future devtools (app logs / network capture / record) */}
+            {/* DevTools launchers */}
             <div className="mt-auto border-t border-gray-800 p-3">
               <div className="text-xs font-semibold text-gray-400 mb-2">DevTools</div>
-              <div className="flex flex-col gap-1.5 opacity-50">
-                {['App logs', 'Network capture', 'Record'].map((t) => (
-                  <div
-                    key={t}
-                    className="flex items-center gap-2 px-2 py-1.5 rounded bg-gray-800 text-xs text-gray-300"
-                  >
-                    <Circle className="w-3 h-3" />
-                    {t}
-                    <span className="ml-auto text-[10px] text-gray-500">soon</span>
-                  </div>
-                ))}
+              <div className="flex flex-col gap-1.5">
+                <button
+                  onClick={() => setTool((t) => (t === 'logs' ? null : 'logs'))}
+                  className={`flex items-center gap-2 px-2 py-1.5 rounded text-xs ${
+                    tool === 'logs'
+                      ? 'bg-gray-700 text-white ring-1 ring-emerald-500/50'
+                      : 'bg-gray-800 text-gray-300 hover:bg-gray-700'
+                  }`}
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  App logs
+                </button>
+                <div
+                  className="flex items-center gap-2 px-2 py-1.5 rounded bg-gray-800 text-xs text-gray-300 opacity-50"
+                >
+                  <Network className="w-3.5 h-3.5" />
+                  Network capture
+                  <span className="ml-auto text-[10px] text-gray-500">soon</span>
+                </div>
+                <div
+                  className="flex items-center gap-2 px-2 py-1.5 rounded bg-gray-800 text-xs text-gray-300 opacity-50"
+                >
+                  <Video className="w-3.5 h-3.5" />
+                  Record
+                  <span className="ml-auto text-[10px] text-gray-500">soon</span>
+                </div>
               </div>
             </div>
           </div>

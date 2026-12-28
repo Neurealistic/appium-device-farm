@@ -446,11 +446,140 @@ async function controlAction(req: Request, res: Response) {
   }
 }
 
+// ---- app logs (SSE) ----
+// A line-oriented Server-Sent-Events stream of the device's log. Android: `adb logcat`
+// (optionally filtered to an app's pid via ?pkg=). iOS sim: `simctl spawn … log stream`;
+// iOS real device: `idb log`. Each line is sent as one SSE `data:` JSON event
+// {raw, level, tag?, ts?} so the panel can colour by level and search the raw text.
+function sseInit(res: Response) {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream; charset=utf-8',
+    'Cache-Control': 'no-cache, no-store, must-revalidate',
+    Connection: 'keep-alive',
+    'X-Accel-Buffering': 'no',
+  });
+  res.write(': ok\n\n');
+  (res as any).flushHeaders?.();
+}
+
+const ANDROID_LOG_RE =
+  /^(\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+\d+\s+\d+\s+([VDIWEFS])\s+(.*?)\s*:\s?(.*)$/;
+
+function parseLogLine(platform: string, line: string): { raw: string; level: string; tag?: string; ts?: string } {
+  if (platform === 'android') {
+    const m = ANDROID_LOG_RE.exec(line);
+    if (m) return { raw: line, ts: m[1], level: m[2], tag: m[3], msg: m[4] } as any;
+    return { raw: line, level: 'I' };
+  }
+  // iOS: no stable column layout across styles — infer level from the type word.
+  let level = 'I';
+  if (/\bFault\b/.test(line)) level = 'F';
+  else if (/\bError\b/.test(line)) level = 'E';
+  else if (/\bDebug\b/.test(line)) level = 'D';
+  return { raw: line, level };
+}
+
+async function resolveAndroidPids(udid: string, pkg: string): Promise<string[]> {
+  try {
+    const out = (await execP(ADB, ['-s', udid, 'shell', 'pidof', pkg])) as string;
+    return out.trim().split(/\s+/).filter(Boolean);
+  } catch {
+    return [];
+  }
+}
+
+async function logStream(req: Request, res: Response) {
+  const { udid } = req.params;
+  const host = req.query.host as string | undefined;
+  const pkg = (req.query.pkg as string | undefined)?.trim();
+  const device = await getDevice({ udid: [udid], filterByHost: host });
+  if (!device) return res.status(404).send('device not found');
+
+  if (device.nodeId !== DevicePlugin.NODE_ID) {
+    try {
+      const upstream = await axios.get(
+        `${device.host}/device-farm/api/logs/${encodeURIComponent(udid)}?host=${encodeURIComponent(device.host)}${pkg ? `&pkg=${encodeURIComponent(pkg)}` : ''}`,
+        { responseType: 'stream' },
+      );
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      upstream.data.pipe(res);
+    } catch (e: any) {
+      res.status(502).send(`logs forward failed: ${e.message}`);
+    }
+    return;
+  }
+
+  sseInit(res);
+  let alive = true;
+  let child: ChildProcess | null = null;
+  const ping = setInterval(() => alive && res.write(': ping\n\n'), 15000);
+  const stop = () => {
+    alive = false;
+    clearInterval(ping);
+    if (child) {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        /* noop */
+      }
+      child = null;
+    }
+  };
+  req.on('close', stop);
+  res.on('error', stop);
+
+  let cmd: string;
+  let args: string[];
+  let env: NodeJS.ProcessEnv | undefined;
+  if (device.platform === 'android') {
+    cmd = ADB;
+    args = ['-s', udid, 'logcat', '-v', 'threadtime', '-T', '200'];
+    if (pkg) for (const p of await resolveAndroidPids(udid, pkg)) args.push(`--pid=${p}`);
+  } else if (device.realDevice) {
+    cmd = IDB;
+    args = ['log', '--udid', udid];
+    env = { ...process.env, PYTHONUNBUFFERED: '1' }; // idb is a Python CLI; unbuffer its pipe
+  } else {
+    cmd = XCRUN;
+    args = ['simctl', 'spawn', udid, 'log', 'stream', '--style', 'compact', '--color', 'none'];
+    if (pkg) args.push('--predicate', `processImagePath contains "${pkg}"`);
+  }
+  if (!alive) return;
+
+  const c = spawn(cmd, args, env ? { env } : {});
+  child = c;
+  let buf = '';
+  c.stdout?.on('data', (b: Buffer) => {
+    if (!alive) return;
+    buf += b.toString('utf8');
+    const lines = buf.split('\n');
+    buf = lines.pop() || '';
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      if (!res.write(`data: ${JSON.stringify(parseLogLine(device.platform, line))}\n\n`)) {
+        c.stdout!.pause();
+        res.once('drain', () => alive && c.stdout!.resume());
+      }
+    }
+  });
+  c.stderr?.on('data', () => {
+    /* logcat/log print notices to stderr; ignore */
+  });
+  c.on('close', () => {
+    if (alive) res.write(`data: ${JSON.stringify({ raw: '[log stream ended]', level: 'S' })}\n\n`);
+  });
+  c.on('error', (e: any) => {
+    log.warn(`logs failed for ${udid}: ${e.message}`);
+    stop();
+  });
+}
+
 function register(router: Router) {
   router.get('/live/:udid', liveStream);
   router.get('/live-h264/:udid', liveH264Stream);
   router.get('/snapshot/:udid', snapshot);
   router.post('/control/:udid/:action', controlAction);
+  router.get('/logs/:udid', logStream);
 }
 
 export default { register };
