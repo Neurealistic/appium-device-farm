@@ -185,8 +185,8 @@ const DeviceControl: React.FC<DeviceControlProps> = ({ device, onClose, onChange
 
         {/* Body: screen (left) + controls / future devtools (right) */}
         <div className="flex flex-1 min-h-0">
-          {/* Live screen */}
-          <div className="flex-1 min-w-0 flex items-center justify-center bg-black p-3">
+          {/* Live screen + on-screen nav bar (like a phone's) */}
+          <div className="flex-1 min-w-0 flex flex-col items-center justify-center bg-black p-3 gap-3">
             <LiveScreen
               ref={imgRef}
               device={device}
@@ -196,10 +196,49 @@ const DeviceControl: React.FC<DeviceControlProps> = ({ device, onClose, onChange
               onPointerUp={onPointerUp}
               onKeyDown={onKeyDown}
               draggable={false}
-              className={`max-h-[78vh] w-auto object-contain rounded select-none outline-none ${
+              className={`max-h-[70vh] w-auto object-contain rounded select-none outline-none ${
                 controllable ? 'cursor-crosshair ring-2 ring-emerald-500/60' : ''
               }`}
             />
+
+            {/* Navigation bar below the screen — Home always centered. iOS shows
+                only Home (no hardware Back / Recents). */}
+            <div className="grid grid-cols-3 items-center gap-8 px-6 py-1.5 rounded-xl bg-gray-800/80 border border-gray-700">
+              <div className="flex justify-start">
+                {isAndroid && (
+                  <button
+                    className={navBtn}
+                    disabled={!controllable}
+                    onClick={() => control(device.udid, 'key', device, { key: 'BACK' })}
+                    title="Back"
+                  >
+                    <ChevronLeft className="w-5 h-5" />
+                  </button>
+                )}
+              </div>
+              <div className="flex justify-center">
+                <button
+                  className={navBtn}
+                  disabled={!controllable}
+                  onClick={() => control(device.udid, 'key', device, { key: 'HOME' })}
+                  title="Home"
+                >
+                  <Home className="w-5 h-5" />
+                </button>
+              </div>
+              <div className="flex justify-end">
+                {isAndroid && (
+                  <button
+                    className={navBtn}
+                    disabled={!controllable}
+                    onClick={() => control(device.udid, 'key', device, { key: 'APP_SWITCH' })}
+                    title="Recents"
+                  >
+                    <Square className="w-5 h-5" />
+                  </button>
+                )}
+              </div>
+            </div>
           </div>
 
           {/* Right rail */}
@@ -222,38 +261,6 @@ const DeviceControl: React.FC<DeviceControlProps> = ({ device, onClose, onChange
                   Release
                 </button>
               )}
-
-              {/* Navigation */}
-              <div className="grid grid-cols-3 gap-2 pt-1">
-                {isAndroid && (
-                  <button
-                    className={navBtn}
-                    disabled={!controllable}
-                    onClick={() => control(device.udid, 'key', device, { key: 'BACK' })}
-                    title="Back"
-                  >
-                    <ChevronLeft className="w-4 h-4" />
-                  </button>
-                )}
-                <button
-                  className={navBtn}
-                  disabled={!controllable}
-                  onClick={() => control(device.udid, 'key', device, { key: 'HOME' })}
-                  title="Home"
-                >
-                  <Home className="w-4 h-4" />
-                </button>
-                {isAndroid && (
-                  <button
-                    className={navBtn}
-                    disabled={!controllable}
-                    onClick={() => control(device.udid, 'key', device, { key: 'APP_SWITCH' })}
-                    title="Recents"
-                  >
-                    <Square className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
 
               <p className="text-xs text-gray-500 pt-1 leading-relaxed">
                 {controllable
