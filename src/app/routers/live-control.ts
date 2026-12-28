@@ -37,6 +37,7 @@ const SR_MAXSIZE = Number(process.env.DF_SR_MAXSIZE || 900); // cap the long edg
 // iOS low-latency H.264 live via `idb video-stream` (continuous, no 180s cap).
 const IOS_SCALE = process.env.DF_IOS_SCALE || '0.5'; // source scale factor (0-1) to keep latency low
 const IOS_FPS = process.env.DF_IOS_FPS ?? '30'; // fixed fps for smooth video; '' or '0' => idb dynamic fps
+const IOS_SWIPE_DELTA = Number(process.env.DF_IOS_SWIPE_DELTA || 12); // smaller = more touch points = smoother drag
 const IDB_COMPANION = process.env.DF_IDB_COMPANION || 'idb_companion';
 const IOS_COMPANION_IDLE = Number(process.env.DF_IOS_COMPANION_IDLE || 1800); // companion self-exits when idle
 
@@ -204,9 +205,15 @@ async function controlDevice(d: IDevice, action: string, body: any): Promise<voi
   if (action === 'tap') {
     await execP(IDB, ['ui', 'tap', ...udid, `${px(body.nx, w)}`, `${px(body.ny, h)}`]);
   } else if (action === 'swipe') {
+    // --duration (mirror the real drag speed, so a flick keeps its momentum) and
+    // --delta (intermediate touch points) make iOS scroll feel continuous instead of
+    // a coarse 2-point jump. idb --duration is in SECONDS.
+    const durS = Math.min(0.8, Math.max(0.05, Number(body.ms || 150) / 1000));
     await execP(IDB, [
       'ui', 'swipe', ...udid,
       `${px(body.nx1, w)}`, `${px(body.ny1, h)}`, `${px(body.nx2, w)}`, `${px(body.ny2, h)}`,
+      '--duration', durS.toFixed(2),
+      '--delta', String(IOS_SWIPE_DELTA),
     ]);
   } else if (action === 'key') {
     if (body.key === 'HOME') await execP(IDB, ['ui', 'button', ...udid, 'HOME']);
