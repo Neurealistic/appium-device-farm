@@ -1,5 +1,34 @@
 # appium-device-farm
 
+---
+
+## ⚠️ macOS setup — check host versions BEFORE installing
+
+> Hard-won lesson building this device farm on a MacBook: **don't blindly `--latest`.** Several tools in the stack break when they are newer than the host supports, with cryptic errors. Check your host versions first, then **pin each tool to match.**
+
+**Pre-install checklist:**
+
+1. **macOS ↔ Xcode** (most important — a wrong pick costs a ~15 GB re-download):
+   - `sw_vers -productVersion` → note your macOS (e.g. `15.3.1`).
+   - Xcode must have `LSMinimumSystemVersion ≤ your macOS`. Check a candidate:
+     `defaults read /Applications/Xcode-<ver>.app/Contents/Info.plist LSMinimumSystemVersion`
+   - Apple's numbering jumps **16 → 26 → 27**. Verified mapping: **macOS 15.3.x → Xcode 16.4** (iOS 18.x sim). Xcode 27.x needs **macOS 26.6**, so don't use it on older macOS.
+   - **Symptom of too-new Xcode:** `xcrun simctl list runtimes` is empty and iOS-runtime registration fails with a CoreSimulator cryptex error (`Cryptex/Personalization ... '/../../../..' can be modified by a non-root user`) — it **fails even under sudo** (an OS-generation mismatch, not a permissions problem).
+   - Install the right one: `xcodes list`, then e.g. `xcodes install 16.4` (not `--latest`). Or use the App Store, which only offers an OS-compatible build.
+   - Registering the iOS simulator runtime needs sudo (`sudo xcodebuild -downloadPlatform iOS`); if it hits a stale mount, restart the daemon first: `sudo launchctl kickstart -k system/com.apple.CoreSimulator.simdiskimaged`.
+
+2. **Node** (runs Appium + this plugin): use **Node LTS (20/22)** via a version manager (e.g. fnm/nvm), NOT Node 24+.
+   - Node 24+ removed `SlowBuffer`, which makes the plugin **crash on load**: `buffer-equal-constant-time ... Cannot read properties of undefined (reading 'prototype')` (via jws/jwa).
+   - Check: `node -e "console.log(process.version, typeof require('buffer').SlowBuffer)"` → must print `function`.
+
+3. **Appium**: pin **`appium@3`** (this plugin's `peerDependencies.appium` is `^3.0.0`), NOT `appium@latest` (4.x reports "may be incompatible").
+
+4. **PATH**: put your version-manager's node bin **before** `/opt/homebrew/bin`, or a Homebrew node/appium can shadow it (and if that Homebrew node is 24+, you are back to the SlowBuffer crash).
+
+**A verified-working combo:** macOS 15.3.x · Node 22 (fnm) · Appium 3.9.x · Xcode 16.4 (iOS 18.5 sim) · drivers uiautomator2 / flutter / xcuitest · this plugin 12.0.3. Tip: run iOS **simulator** sessions with `appium:isHeadless: true` to skip the Simulator GUI (lighter, and avoids a macOS GUI crash dialog).
+
+---
+
 <h1 align="center">
 	<br>
 	<img src="assets/DeviceFarm-Logo.jpg" alt="DeviceFarm">
