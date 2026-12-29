@@ -41,20 +41,50 @@ export class RemoteSession extends DeviceFarmSession {
       });
   }
 
+  // appium-flutter-driver proxies native commands (start/stop_recording_screen) to the underlying
+  // UIA2/XCUITest driver ONLY in NATIVE_APP context; in FLUTTER context they are NotYetImplemented.
+  // So we switch to NATIVE_APP around the recording calls, then restore the previous context.
+  private async getContext(): Promise<string | undefined> {
+    return axios({
+      method: 'get',
+      url: `${this.baseUrl}/session/${this.sessionId}/context`,
+    })
+      .then((response) => response?.data?.value)
+      .catch(() => undefined);
+  }
+
+  private async setContext(name: string): Promise<void> {
+    await axios({
+      method: 'post',
+      url: `${this.baseUrl}/session/${this.sessionId}/context`,
+      data: { name },
+    }).catch((error) => {
+      log.error(
+        `Error switching to context ${name} for session ${this.sessionId} on node ${this.baseUrl}. Error: ${error}`,
+      );
+    });
+  }
+
   async stopVideoRecording() {
     if (this.isVideoAvailable) {
-      return axios({
-        method: 'post',
-        url: `${this.baseUrl}/session/${this.sessionId}/appium/stop_recording_screen`,
-        data: {},
-      })
-        .then((response) => (response.status === 200 ? response?.data?.value : ''))
-        .catch((error) => {
-          log.error(
-            `Error stopping video recording for session ${this.sessionId} on node ${this.baseUrl}. Error: ${error}`,
-          );
-          return '';
+      const previousContext = (await this.getContext()) || 'FLUTTER';
+      const switched = previousContext !== 'NATIVE_APP';
+      if (switched) await this.setContext('NATIVE_APP');
+      try {
+        const response = await axios({
+          method: 'post',
+          url: `${this.baseUrl}/session/${this.sessionId}/appium/stop_recording_screen`,
+          data: {},
         });
+        return response.status === 200 ? response?.data?.value : '';
+      } catch (error) {
+        log.error(
+          `Error stopping video recording for session ${this.sessionId} on node ${this.baseUrl}. Error: ${error}`,
+        );
+        return '';
+      } finally {
+        if (switched) await this.setContext(previousContext);
+      }
     }
     return '';
   }
@@ -66,27 +96,34 @@ export class RemoteSession extends DeviceFarmSession {
       resolution = options.resolution.replace('x', ':');
       size = options.resolution.replace(':', 'x');
     }
-    return axios({
-      method: 'post',
-      url: `${this.baseUrl}/session/${this.sessionId}/appium/start_recording_screen`,
-      data: {
-        options: {
-          videoType: 'libx264',
-          videoFps: 10,
-          videoScale: resolution,
-          videoSize: size,
-          timeLimit: options?.timeLimit || 1800,
+    const previousContext = (await this.getContext()) || 'FLUTTER';
+    const switched = previousContext !== 'NATIVE_APP';
+    if (switched) await this.setContext('NATIVE_APP');
+    try {
+      const response = await axios({
+        method: 'post',
+        url: `${this.baseUrl}/session/${this.sessionId}/appium/start_recording_screen`,
+        data: {
+          options: {
+            videoType: 'libx264',
+            videoFps: 10,
+            videoScale: resolution,
+            videoSize: size,
+            timeLimit: options?.timeLimit || 1800,
+            // UIA2 forceRestart (default true) kills existing screenrecord first and waits for it
+            // to stop; on emulators that terminate check times out -> 500. We start fresh, so skip it.
+            forceRestart: false,
+          },
         },
-      },
-    })
-      .then((response) => {
-        this.isVideoAvailable = response.status === 200;
-      })
-      .catch((error) => {
-        log.error(
-          `Error starting video recording for session ${this.sessionId} on node ${this.baseUrl}. Error: ${error}`,
-        );
       });
+      this.isVideoAvailable = response.status === 200;
+    } catch (error) {
+      log.error(
+        `Error starting video recording for session ${this.sessionId} on node ${this.baseUrl}. Error: ${error}`,
+      );
+    } finally {
+      if (switched) await this.setContext(previousContext);
+    }
   }
 
   async startDeviceLog() {

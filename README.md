@@ -29,6 +29,30 @@
 
 ---
 
+## 🛠️ Historical issues & fixes (recording a Flutter-driver suite through the dashboard)
+
+Problems hit while getting a **Flutter automation suite** (`automationName=Flutter`) to run against this grid with the dashboard **Builds** page capturing a **named build, a named session, and a video**. Each is listed as Symptom → Cause → Fix. (For host/toolchain crashes — Node `SlowBuffer`, Appium 4, Xcode/macOS mismatch — see the *macOS setup* section above.)
+
+### 1. Flutter-driver session: screen recording returns `405` / `NotYetImplemented`
+- **Symptom:** With video recording enabled on a `Flutter` session, the server logs `POST .../appium/start_recording_screen 405` (or `NotYetImplementedError`), and no video is saved.
+- **Cause:** `appium-flutter-driver` only proxies native commands (`start`/`stop_recording_screen`) to the underlying UiAutomator2 / XCUITest driver **in `NATIVE_APP` context**. In the default `FLUTTER` context those commands are not implemented (see [appium/appium-flutter-driver#778](https://github.com/appium/appium-flutter-driver/issues/778)). The dashboard called the recording command in whatever context the session was in (FLUTTER).
+- **Fix:** `RemoteSession.startVideoRecording` / `stopVideoRecording` now switch to `NATIVE_APP` around the recording call and restore the previous context afterwards — `src/dashboard/sessions/RemoteSession.ts`.
+
+### 2. `POST /session` fails `500 — Unknown argument 'buildId'` once a session has a name
+- **Symptom:** Session creation returns 500 **only when a session name is supplied** (e.g. via a `name` capability); the log shows `PrismaClientValidationError: Unknown argument 'buildId'. Did you mean 'build'?`. Unnamed sessions work fine, which makes it look like a database/Prisma-client problem — it is not.
+- **Cause:** `DashboardEventManager.onSessionStarted` wrote the session row with a `title` field, but the Prisma `Session` model has no `title` column — the field is `name`. When no name was set the value was `undefined` (Prisma silently drops `undefined`, so it slipped through); once set, the stray `title` broke validation — and Prisma's message misleadingly blamed `buildId` (the first field in the payload), because the unknown field pushed the call onto the *checked* create input, where the scalar FK `buildId` is not a valid argument.
+- **Fix:** write `name:` instead of `title:` in the create payload — `src/dashboard/event-manager.ts`. (The Builds page already reads `session.name`.)
+
+### 3. Android emulator recording: `Unable to stop the background screen recording … Timing out`
+- **Symptom:** `start_recording_screen` reaches the UiAutomator2 driver (no more 405) but returns 500 after ~20 s; the log shows `Unable to stop the background screen recording: Condition unmet … Timing out`.
+- **Cause:** UiAutomator2's `startRecordingScreen` defaults to `forceRestart: true`, which first terminates any existing `screenrecord` process and waits for it to stop. On emulators that terminate/confirm loop times out.
+- **Fix:** pass `forceRestart: false` in the recording options — a freshly-created session has nothing to stop — `src/dashboard/sessions/RemoteSession.ts`. (The emulator itself records fine: `adb shell screenrecord …` produces a valid file.)
+
+### Usage note — the app under test must be a debug/profile build
+`appium-flutter-driver` attaches to the **Dart VM Service**, which a **release** build does not expose. A release APK fails at session start with *"No … Observatory URL … was found in the device log"*, after which the client retries driver creation several times and gives up. Install a **debug or profile** build (one compiled with `enableFlutterDriverExtension()`); verify with `adb shell dumpsys package <pkg> | grep flags` → the flags must include `DEBUGGABLE`.
+
+---
+
 <h1 align="center">
 	<br>
 	<img src="assets/DeviceFarm-Logo.jpg" alt="DeviceFarm">
