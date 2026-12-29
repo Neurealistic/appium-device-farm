@@ -347,7 +347,13 @@ export default class DeviceExplorer extends React.Component<
       filter: DEFAULT_FILTER,
       enableDevicePolling: true,
       showFilterPopup: false,
-      liveView: false,
+      liveView: (() => {
+        try {
+          return localStorage.getItem('deviceFarm.liveView') === 'true';
+        } catch {
+          return false;
+        }
+      })(),
       connectedOnly: true,
       selectedDevice: null,
     };
@@ -684,7 +690,15 @@ export default class DeviceExplorer extends React.Component<
                   type="checkbox"
                   className="sr-only peer"
                   checked={this.state.liveView}
-                  onChange={(e) => this.setState({ liveView: e.target.checked })}
+                  onChange={(e) => {
+                    const liveView = e.target.checked;
+                    try {
+                      localStorage.setItem('deviceFarm.liveView', String(liveView));
+                    } catch {
+                      /* localStorage unavailable (private mode / blocked) — ignore */
+                    }
+                    this.setState({ liveView });
+                  }}
                 />
                 <span className="relative w-10 h-5 rounded-full bg-gray-700 peer-checked:bg-emerald-600 transition-colors after:content-[''] after:absolute after:top-0.5 after:left-0.5 after:h-4 after:w-4 after:rounded-full after:bg-white after:transition-transform peer-checked:after:translate-x-5" />
                 <span className="text-sm text-gray-200">Live view</span>

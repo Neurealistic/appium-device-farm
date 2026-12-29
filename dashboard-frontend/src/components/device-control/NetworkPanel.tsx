@@ -288,7 +288,7 @@ const NetworkPanel: React.FC<Props> = ({ device, onClose }) => {
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Filter — e.g.  method:GET  status:2xx  domain:gojitsu  -mime:image"
+            placeholder="Filter — e.g.  method:GET  status:2xx  domain:example.com  -mime:image"
             className="w-full pl-7 pr-2 py-1 text-xs bg-gray-900 border border-gray-700 rounded text-gray-200 placeholder-gray-600 focus:outline-none focus:border-gray-500 font-mono"
           />
         </div>
